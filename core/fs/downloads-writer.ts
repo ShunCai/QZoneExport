@@ -15,6 +15,21 @@
  * onMessage 多监听器机制，天然避开（与探针 dlsub 同因同解）。
  */
 
+import { bytesToBase64 } from '../shared/utils';
+import { DiskFS } from './disk-fs';
+
+/**
+ * 当前运行环境是否需要走 Downloads 后端落盘：
+ * - Firefox 构建（`isFirefox=true`），或
+ * - 不支持/未启用 File System Access API（`showDirectoryPicker` 不可用，如 Brave Origin / 360 等）
+ */
+export function shouldUseDownloadsBackend(
+    isFirefox: boolean,
+    diskSupported: boolean = DiskFS.isSupported(),
+): boolean {
+    return isFirefox || !diskSupported;
+}
+
 export interface DownloadsBackendOptions {
     /** 并发提交上限（与 downloadThread 共享同一配置值），默认 4 */
     concurrency?: number;
@@ -149,9 +164,10 @@ export class DownloadsBackend {
             if (typeof item.data === 'string') {
                 payload.data = item.data;
             } else {
-                // 传精确范围的 ArrayBuffer（底层 buffer 可能更大）；结构化克隆跨上下文后仍为 ArrayBuffer
-                const u = item.data;
-                payload.data = u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength);
+                // Chromium 的 chrome.runtime.Port.postMessage 底层使用 JSON 序列化，
+                // 直接传 ArrayBuffer 会退化为 {} 丢失字节；统一使用 base64 字符串通道兼容双端。
+                payload.data = bytesToBase64(item.data);
+                payload.encoding = 'base64';
             }
             try {
                 port.postMessage(payload);

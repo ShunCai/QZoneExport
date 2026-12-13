@@ -25,6 +25,7 @@ import {
     mediaSummaryText,
 } from '../../core/shared/backup-options';
 import { describeCategory } from '../../core/shared/errors';
+import { shouldUseDownloadsBackend } from '../../core/fs/downloads-writer';
 
 /** 首次使用引导（只讲「如何发起第一次备份」，看过后记 localStorage 不再弹） */
 const GUIDE_FLAG = 'QZoneExport_GuideSeen';
@@ -75,8 +76,9 @@ const albumDropdownOpen = ref(false);
 const albumFilter = ref('');
 const albumSearchRef = ref<HTMLInputElement | null>(null);
 const diariesEncrypted = ref(false);
+const useDownloadsMode = shouldUseDownloadsBackend(import.meta.env.FIREFOX);
 // 初值用共享默认值，避免首次安装（sync 无配置）时 popup 与配置页默认值对不上
-const downloadType = ref(defaultDownloadTypeFor(import.meta.env.FIREFOX));
+const downloadType = ref(defaultDownloadTypeFor(useDownloadsMode));
 const mediaMode = ref(DEFAULT_MEDIA_MODE);
 const exportText = ref(DEFAULT_EXPORT_TYPE);
 const starting = ref(false);
@@ -302,8 +304,8 @@ onMounted(async () => {
             if (dt === 'File') {
                 dt = 'Browser'; // File（助手内部）模式已淘汰，历史配置归一化
             }
-            if (import.meta.env.FIREFOX && dt === 'Disk') {
-                dt = 'Browser'; // Firefox 形态 B：直写目录不可用
+            if (useDownloadsMode && dt === 'Disk') {
+                dt = 'Browser'; // 不支持目录选择（Firefox 或禁用 showDirectoryPicker 的 Chromium）：直写目录不可用
             }
             downloadType.value = dt;
             mediaMode.value = config?.Common?.mediaMode || DEFAULT_MEDIA_MODE;
