@@ -15,6 +15,7 @@ import {
     type LaunchPopupBehavior,
 } from '../core/shared/backup-options';
 import { describeCategory } from '../core/shared/errors';
+import { shouldUseDownloadsBackend } from '../core/fs/downloads-writer';
 
 /**
  * 页面内提示（新版三态机引导）
@@ -94,10 +95,10 @@ interface AlbumItem {
 }
 
 /** 兜底默认摘要（配置拉取失败时显示），全部由 COMMON_DEFAULTS 派生，不再手写文案 */
-const isFirefox = import.meta.env.FIREFOX;
+const useDownloadsMode = shouldUseDownloadsBackend(import.meta.env.FIREFOX);
 const DEFAULT_SUMMARY: BackupLaunchContext['summary'] = {
-    mediaText: mediaSummaryText(DEFAULT_MEDIA_MODE, defaultDownloadTypeFor(isFirefox)),
-    downloadType: defaultDownloadTypeFor(isFirefox),
+    mediaText: mediaSummaryText(DEFAULT_MEDIA_MODE, defaultDownloadTypeFor(useDownloadsMode)),
+    downloadType: defaultDownloadTypeFor(useDownloadsMode),
     mediaMode: DEFAULT_MEDIA_MODE,
     exportText: DEFAULT_EXPORT_TYPE,
 };
@@ -117,9 +118,9 @@ async function readExportSummary(): Promise<BackupLaunchContext['summary']> {
     try {
         const sync = await chrome.storage.sync.get(['Common']);
         const Common = (sync.Common as any) ?? {};
-        const rawDt = Common.downloadType ?? defaultDownloadTypeFor(isFirefox);
-        // Firefox 形态 B：直写目录(Disk)不可用，历史/Chrome 配置归一化为 Browser
-        const downloadType = isFirefox && rawDt === 'Disk' ? 'Browser' : rawDt;
+        const rawDt = Common.downloadType ?? defaultDownloadTypeFor(useDownloadsMode);
+        // 直写目录(Disk)不可用时归一化为 Browser
+        const downloadType = useDownloadsMode && rawDt === 'Disk' ? 'Browser' : rawDt;
         const mediaMode = Common.mediaMode ?? DEFAULT_MEDIA_MODE;
         return {
             mediaText: mediaSummaryText(mediaMode, downloadType),

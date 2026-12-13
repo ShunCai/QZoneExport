@@ -20,7 +20,7 @@ import { Requester, type RetryConfig } from '../core/qzone-api/request';
 import { BackupDb, type ModuleBackupRow } from '../core/store/backup-db';
 import { DiskFS } from '../core/fs/disk-fs';
 import { FileWriter } from '../core/fs/writer';
-import { DownloadsBackend } from '../core/fs/downloads-writer';
+import { DownloadsBackend, shouldUseDownloadsBackend } from '../core/fs/downloads-writer';
 import { autoFileSuffix } from '../core/net/suffix';
 import { installDownloadManager, type DownloadManager } from '../core/downloader/manager';
 import { exportModuleMarkdown, resetMarkdownRootIndex } from '../core/export/markdown';
@@ -62,11 +62,12 @@ declare global {
 /* ===== 全局共享状态 ===== */
 
 const sharedDisk = new DiskFS();
-// 形态 B（Firefox）：无 File System Access + 任何上下文无 SW 流式（探针实锤），
-// 文案/查看器经 downloads.download 直写下载目录（下载目录/QQ空间备份_<uin>/），内存=单文件。
-// 仅 Firefox 装配 Downloads 后端；Chrome 走 DiskFS 直写盘（ZipCollector 已下线，见 writer.ts）。
+// 不支持 File System Access API 的环境（Firefox，以及禁用 showDirectoryPicker 的
+// Brave Origin / 360 等 Chromium 浏览器）统一装配 Downloads 后端，经 background
+// downloads.download 直写下载目录（下载目录/QQ空间备份_<uin>/），避免文本/数据文件丢失（#119）。
 const isFirefox = import.meta.env.FIREFOX;
-const downloadsBackend: DownloadsBackend | null = isFirefox
+const useDownloadsMode = shouldUseDownloadsBackend(isFirefox);
+const downloadsBackend: DownloadsBackend | null = useDownloadsMode
     ? new DownloadsBackend({
         // 文案/查看器落盘进度并入媒体进度面板（写文件 N/M），用户拍板
         onProgress: (done, total) => {
@@ -236,10 +237,9 @@ interface PrecheckResult {
  */
 async function preCheckDownloader(): Promise<PrecheckResult> {
     const cfg = (qzoneConfig.Common || {}) as Record<string, unknown>;
-    // 配置缺失时按默认下载方式兜底；Firefox 下直写目录(Disk)不可用，默认浏览器下载器
-    const rawType = String(cfg.downloadType || defaultDownloadTypeFor(isFirefox));
-    // Firefox 形态 B：直写目录不可用 → 归一化为浏览器下载器
-    const downloadType = isFirefox && rawType === 'Disk' ? 'Browser' : rawType;
+    // 配置缺失时按默认下载方式兜底；不支持直写目录(Disk)时默认并归一化为浏览器下载器
+    const rawType = String(cfg.downloadType || defaultDownloadTypeFor(useDownloadsMode));
+    const downloadType = useDownloadsMode && rawType === 'Disk' ? 'Browser' : rawType;
     const mediaMode = String(cfg.mediaMode || '');
 
     if (mediaMode === 'Link' || downloadType === 'Disk') return { ok: true, message: '下载器预检通过：当前模式无需下载器' };
@@ -505,9 +505,9 @@ async function createHost(targetUin: number): Promise<BackupHost> {
             try {
                 if (dm && typeof dm.upsert === 'function') {
                     const cfg = (globalTarget['QZone_Config'] || {}) as Record<string, Record<string, unknown>>;
-                    const rawDt = String((cfg.Common && cfg.Common.downloadType) || DEFAULT_DOWNLOAD_TYPE);
-                    // Firefox 下直写目录(Disk)不可用 → 归一化为 browser
-                    const dt = isFirefox && rawDt === 'Disk' ? 'Browser' : rawDt;
+                    const rawDt = String((cfg.Common && cfg.Common.downloadType) || defaultDownloadTypeFor(useDownloadsMode));
+                    // 直写目录(Disk)不可用时归一化为 browser
+                    const dt = useDownloadsMode && rawDt === 'Disk' ? 'Browser' : rawDt;
                     const trackerType: 'browser' | 'disk' | 'aria2' =
                         dt === 'Aria2' ? 'aria2' : dt === 'Disk' ? 'disk' : 'browser';
                     if (trackerType === 'aria2' && !aria2Configured) {
@@ -840,14 +840,15 @@ export default defineContentScript({
                                 if (!pre.ok) { panel.error?.(pre.message); return; }
                                 panel.setStage?.(pre.message, '预检通过');
                                 // 产出方式由运行环境能力决定（用户无需手动选择）：
-                                // 支持 File System Access API → 直写本地目录；否则（Firefox）经 Downloads 直写下载目录。
-                                // 因此只有环境支持时才在开始前弹目录选择。
-                                const useDirectory = DiskFS.isSupported();
+                                // 支持 File System Access API → 直写本地目录；否则经 Downloads 直写下载目录。
+                                const useDirectory = !useDownloadsMode;
                                 if (useDirectory) {
                                     await panel.waitForDirectory?.(async () => {
                                         const api = window['__QZ_BACKUP_API__'] as Record<string, () => Promise<string>> | undefined;
                                         return api?.selectRoot ? await api.selectRoot() : '';
                                     });
+                                } else if (!isFirefox) {
+                                    panel.setStage?.('当前浏览器未启用目录选择（File System Access API），已切换为浏览器下载兜底模式…', '浏览器下载模式');
                                 }
                                 // 正式运行备份
                                 window['QZone_Common_Target'] = window['QZone_Common_Target'] || {};
