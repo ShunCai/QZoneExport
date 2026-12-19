@@ -5,7 +5,7 @@ import { BG_MSG, DLEvent } from '../core/shared/messages';
 import { bytesToBase64 } from '../core/shared/utils';
 import { loadConfig, saveConfig } from '../core/shared/config';
 import { COMMON_DEFAULTS } from '../core/shared/backup-options';
-import { buildRefererRule, buildHttpsUpgradeRule } from '../core/downloader/dnr-auto';
+import { buildRefererRule, buildHttpsUpgradeRule, refererParentHost, isRefererHostAllowed } from '../core/downloader/dnr-auto';
 import { TaskQueue } from '../core/downloader/task-queue';
 import { BackupDb } from '../core/store/backup-db';
 
@@ -138,7 +138,8 @@ async function registerDnrRules(): Promise<void> {
 
     const addRules: chrome.declarativeNetRequest.Rule[] = [];
     urls.forEach((url, idx) => {
-        if (!url) return;
+        // 旧版本可能把 `com` 这类单段后缀写进 refererUrls，跳过以免生成 `||com^`
+        if (!isRefererHostAllowed(url)) return;
         // 域名锚点匹配 `||url^`，与自动注册路径(buildRefererRule)对齐，
         // 避免裸子串匹配误伤仿冒/无关域名（如 evilgtimg.com、gtimg.com.evil.com）。
         const urlFilter = `||${url}^`;
@@ -657,7 +658,7 @@ export default defineBackground(() => {
             try { host = new URL(url).hostname; } catch { /* ignore */ }
             if (host) {
                 try {
-                    const parent = host.includes('.') ? host.split('.').slice(1).join('.') : host;
+                    const parent = refererParentHost(host);
                     await addDnrHostRule(parent);
                 } catch { /* DNR 不可用（如测试环境）时忽略，回退为无 Referer 请求 */ }
             }
