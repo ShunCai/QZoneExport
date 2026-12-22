@@ -52,6 +52,7 @@ import {
     type LaunchPopupBehavior,
 } from '../../core/shared/backup-options';
 import { DiskFS } from '../../core/fs/disk-fs';
+import { shouldUseDownloadsBackend } from '../../core/fs/downloads-writer';
 
 /** 全局文案格式（彻底全局，各模块不再单独配置；JSON 始终导出、好友额外导出 Excel，均不在此选择） */
 const GLOBAL_EXPORT_OPTIONS = [
@@ -266,10 +267,11 @@ const downloadTypeOptions = computed(() => downloadTypeOptionsFor(import.meta.en
     opt.value === 'Disk' ? { ...opt, disabled: !isDirectory.value } : opt
 )));
 
-// Firefox 形态 B：直写目录(Disk)不可用。用 watch 归一化而非一次性判断——
-// 初始 COMMON_DEFAULTS、onMounted 异步 loadConfig 深合并（重装后 storage 空会兜底回 Disk）、
+// 不支持 File System Access API（Firefox 或禁用 showDirectoryPicker 的 Chromium）时直写目录(Disk)不可用。
+// 用 watch 归一化而非一次性判断——初始 COMMON_DEFAULTS、onMounted 异步 loadConfig 深合并、
 // 重置设置等任何来源写入 Disk 都会被改回 Browser，避免下拉显示空/选中无效项。
-if (import.meta.env.FIREFOX) {
+const useDownloadsMode = shouldUseDownloadsBackend(import.meta.env.FIREFOX);
+if (useDownloadsMode) {
     watch(
         () => config.Common.downloadType,
         (v) => { if (v === 'Disk') config.Common.downloadType = 'Browser'; },
@@ -495,8 +497,8 @@ async function onReset(): Promise<void> {
     }
     // 重建默认配置（与 loadConfig 的深合并逻辑一致）
     const fresh: Record<string, any> = { Common: { ...COMMON_DEFAULTS } };
-    // Firefox 形态 B：直写目录(Disk)不可用，重置后的下载方式默认浏览器下载器（Chrome 下该函数返回 'Disk' 与默认一致）
-    fresh.Common.downloadType = defaultDownloadTypeFor(import.meta.env.FIREFOX);
+    // 不支持直写目录(Disk)的环境，重置后的下载方式默认浏览器下载器
+    fresh.Common.downloadType = defaultDownloadTypeFor(useDownloadsMode);
     fresh.Common.Aria2 = { ...COMMON_DEFAULTS.Aria2 };
     for (const name of Object.keys(MODULE_DEFAULTS)) {
         fresh[name] = JSON.parse(JSON.stringify(MODULE_DEFAULTS[name]));

@@ -3,6 +3,7 @@ import { defineBackground } from 'wxt/utils/define-background';
 import { registerKeepAlive, startKeepAlive, stopKeepAlive, KEEPALIVE_ALARM } from '../core/ext/keepalive';
 import { BG_MSG, DLEvent } from '../core/shared/messages';
 import { bytesToBase64 } from '../core/shared/utils';
+import { handleQzeWriteFile } from '../core/fs/qze-write';
 import { loadConfig, saveConfig } from '../core/shared/config';
 import { COMMON_DEFAULTS } from '../core/shared/backup-options';
 import { buildRefererRule, buildHttpsUpgradeRule, refererParentHost, isRefererHostAllowed } from '../core/downloader/dnr-auto';
@@ -1172,65 +1173,29 @@ export default defineBackground(() => {
         return true;
     });
 
-    /* ===== Firefox 文案/查看器落盘通道（形态 B：content 数据 → background blob → downloads.download 直写） =====
+    /* ===== 文案/查看器落盘通道（content 数据 → background downloads.download 直写） =====
      * DownloadsBackend（core/fs/downloads-writer.ts）经 onConnect('qze-write') 提交写文件请求。
      * 走 onConnect 而非 onMessage：主 onMessage 监听器是 async，会压制其他监听器的异步响应。
-     * data 支持 string（文本）或 ArrayBuffer/Uint8Array（二进制，结构化克隆跨上下文）。
-     * filename 相对默认下载目录、支持子目录（Firefox 已探针实测自动创建），落盘到
-     * 下载目录/QQ空间备份_<uin>/<path>，内存=单文件。
+     * 支持 Firefox（URL.createObjectURL）与 Chromium MV3 Service Worker（自动回退 data: URL），
+     * 覆盖 Firefox 及禁用 showDirectoryPicker 的 Chromium 浏览器（#119）。
      */
     chrome.runtime.onConnect.addListener((port) => {
         if (port.name !== 'qze-write') return;
         port.onMessage.addListener((msg: any) => {
             if (!msg || msg.cmd !== 'write_file') return;
-            const path = typeof msg.path === 'string' && msg.path ? msg.path : '';
-            const data = msg.data;
-            if (!path || (typeof data !== 'string' && !(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data))) {
-                try { port.postMessage({ ok: false, error: '无效的 write_file 参数' }); } catch { /* ignore */ }
-                return;
-            }
-            (async () => {
-                let bytes: Uint8Array;
-                if (typeof data === 'string') {
-                    bytes = new TextEncoder().encode(data);
-                } else if (data instanceof ArrayBuffer) {
-                    bytes = new Uint8Array(data);
-                } else {
-                    bytes = new Uint8Array(
-                        (data as ArrayBufferView).buffer,
-                        (data as ArrayBufferView).byteOffset,
-                        (data as ArrayBufferView).byteLength,
-                    );
-                }
-                // slice 转成精确范围 ArrayBuffer（BlobPart 要求 ArrayBuffer，不接受 ArrayBufferLike/SharedArrayBuffer）
-                const blob = new Blob(
-                    [bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer],
-                    { type: 'application/octet-stream' },
-                );
-                const url = URL.createObjectURL(blob);
-                try {
-                    const id = await chrome.downloads.download({
-                        url, filename: path, conflictAction: 'overwrite', saveAs: false,
-                    });
-                    // 轮询 search 等 complete/interrupted（与探针 dlsub 同法）
-                    const state = await new Promise<string>((resolve) => {
-                        const t0 = Date.now();
-                        const timer = setInterval(async () => {
-                            const items = await chrome.downloads.search({ id }).catch(() => []);
-                            const it = items && items[0];
-                            if (!it) { clearInterval(timer); resolve('missing'); return; }
-                            if (it.state === 'complete' || it.state === 'interrupted' || Date.now() - t0 > 30000) {
-                                clearInterval(timer);
-                                resolve(it.state);
-                            }
-                        }, 300);
-                    });
-                    if (state === 'complete') return { ok: true };
-                    return { ok: false, error: '下载未完成: ' + state + ' (' + path + ')' };
-                } finally {
-                    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
-                }
-            })().then((r) => { try { port.postMessage(r); } catch { /* ignore */ } })
+            const createObjectURL = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+                ? URL.createObjectURL.bind(URL)
+                : undefined;
+            const revokeObjectURL = typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function'
+                ? URL.revokeObjectURL.bind(URL)
+                : undefined;
+            handleQzeWriteFile(msg, {
+                download: (opts) => chrome.downloads.download(opts),
+                search: (query) => chrome.downloads.search(query),
+                createObjectURL,
+                revokeObjectURL,
+                normalizePath: DLPresetNames.normalize,
+            }).then((r) => { try { port.postMessage(r); } catch { /* ignore */ } })
               .catch((e: unknown) => {
                 try { port.postMessage({ ok: false, error: String(e && ((e as Error).stack || (e as Error).message) || e) }); } catch { /* ignore */ }
             });
