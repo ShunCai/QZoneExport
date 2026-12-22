@@ -47,6 +47,23 @@ export function looksLikeRefererMissing(error: string): boolean {
 }
 
 /**
+ * 代理 fetch 注册 Referer 规则时使用的「父域」：去掉最左一段，使 302 两跳（如
+ * r.photo.store.qq.com → photocq.photo.store.qq.com）都被 `||photo.store.qq.com^` 覆盖。
+ * 只有三段及以上的域名才截取；两段（example.com）或 IP 保持原样，
+ * 否则会得到 `com` 这类顶级后缀，生成 `||com^` 改写所有 .com 站点请求的 Referer。
+ */
+export function refererParentHost(host: string): string {
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return host;
+    const labels = host.split('.');
+    return labels.length >= 3 ? labels.slice(1).join('.') : host;
+}
+
+/** refererUrls 条目是否可安全生成 `||host^` 规则：拒绝空值与 `com` 这类不含点的单段后缀 */
+export function isRefererHostAllowed(host: string): boolean {
+    return !!host && host.includes('.');
+}
+
+/**
  * 针对某 host 生成一条「设置 Referer」的 DNR modifyHeaders 规则。
  * id 由调用方分配（避开既有 referer 规则 1..N 与全局 CORS 规则 1000）。
  * 规则对所有 xmlhttprequest 生效，与 registerDnrRules 中既有 referer 规则行为一致。

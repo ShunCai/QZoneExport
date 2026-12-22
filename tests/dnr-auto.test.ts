@@ -2,7 +2,7 @@
  * dnr-auto 纯函数单测：Disk 失败自动识别「疑似 Referer 缺失」并生成 DNR 规则。
  */
 import { describe, it, expect } from 'vitest';
-import { extractHost, looksLikeRefererMissing, buildRefererRule, buildHttpsUpgradeRule, HTTPS_UPGRADE_RULE_ID } from '../core/downloader/dnr-auto';
+import { extractHost, looksLikeRefererMissing, buildRefererRule, buildHttpsUpgradeRule, HTTPS_UPGRADE_RULE_ID, refererParentHost, isRefererHostAllowed } from '../core/downloader/dnr-auto';
 
 describe('dnr-auto 纯函数', () => {
     it('extractHost 仅接受 http/https，拒绝非 http(s) 协议', () => {
@@ -53,5 +53,22 @@ describe('dnr-auto 纯函数', () => {
         expect(r.condition.resourceTypes).toContain('xmlhttprequest');
         // 重定向产生的新请求仍带原 initiator，故 302 的 http Location 也会被本规则升 https
         expect(r.priority).toBe(1);
+    });
+    it('refererParentHost 只对三段及以上域名取父域，两段域名与 IP 保持原样（#121）', () => {
+        expect(refererParentHost('r.photo.store.qq.com')).toBe('photo.store.qq.com');
+        expect(refererParentHost('photocq.photo.store.qq.com')).toBe('photo.store.qq.com');
+        expect(refererParentHost('shp.qpic.cn')).toBe('qpic.cn');
+        // 两段域名若截掉首段会得到 `com`，生成 `||com^` 改写所有 .com 站点的 Referer
+        expect(refererParentHost('example.com')).toBe('example.com');
+        expect(refererParentHost('qpic.cn')).toBe('qpic.cn');
+        expect(refererParentHost('localhost')).toBe('localhost');
+        expect(refererParentHost('192.168.1.10')).toBe('192.168.1.10');
+    });
+
+    it('isRefererHostAllowed 拒绝空值与 `com` 这类单段后缀', () => {
+        expect(isRefererHostAllowed('qpic.cn')).toBe(true);
+        expect(isRefererHostAllowed('photo.store.qq.com')).toBe(true);
+        expect(isRefererHostAllowed('com')).toBe(false);
+        expect(isRefererHostAllowed('')).toBe(false);
     });
 });
