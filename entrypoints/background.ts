@@ -5,7 +5,7 @@ import { BG_MSG, DLEvent } from '../core/shared/messages';
 import { bytesToBase64 } from '../core/shared/utils';
 import { loadConfig, saveConfig } from '../core/shared/config';
 import { COMMON_DEFAULTS } from '../core/shared/backup-options';
-import { buildRefererRule, buildHttpsUpgradeRule } from '../core/downloader/dnr-auto';
+import { buildRefererRule, buildHttpsUpgradeRule, getRefererRuleDomain, sanitizeRefererDomains } from '../core/downloader/dnr-auto';
 import { TaskQueue } from '../core/downloader/task-queue';
 import { BackupDb } from '../core/store/backup-db';
 
@@ -129,16 +129,25 @@ async function getMimeType(url: string, timeout?: number): Promise<string> {
     }
 }
 
+/** Referer 规则只作用于 QQ 空间页面及扩展自身发起的请求，避免影响用户正常浏览其它站点。 */
+function getRefererInitiatorDomains(): string[] {
+    return Array.from(new Set(['qzone.qq.com', chrome.runtime?.id || ''].filter(Boolean)));
+}
+
 /** 备份开始时注册 Referer/CORS/https 升级规则（来源：默认配置 + 用户配置 + 运行中自动发现的域名） */
 async function registerDnrRules(): Promise<void> {
     if (!chrome.declarativeNetRequest) return;
     const sync = await chrome.storage.sync.get(['Common']);
-    const userUrls: string[] = (sync.Common as any)?.refererUrls || [];
-    const urls = [...new Set(userUrls)];
+    const rawUserUrls = (sync.Common as any)?.refererUrls;
+    // 清理旧版本自动推导父域时可能写入的 `com` / `com.cn` 等 TLD/公共后缀污染项
+    const userUrls = sanitizeRefererDomains(Array.isArray(rawUserUrls) ? rawUserUrls : []);
+    if (Array.isArray(rawUserUrls) && (userUrls.length !== rawUserUrls.length || userUrls.some((url, i) => url !== rawUserUrls[i]))) {
+        await chrome.storage.sync.set({ Common: { ...(sync.Common as any), refererUrls: userUrls } });
+    }
+    const refererInitiators = getRefererInitiatorDomains();
 
     const addRules: chrome.declarativeNetRequest.Rule[] = [];
-    urls.forEach((url, idx) => {
-        if (!url) return;
+    userUrls.forEach((url, idx) => {
         // 域名锚点匹配 `||url^`，与自动注册路径(buildRefererRule)对齐，
         // 避免裸子串匹配误伤仿冒/无关域名（如 evilgtimg.com、gtimg.com.evil.com）。
         const urlFilter = `||${url}^`;
@@ -149,7 +158,7 @@ async function registerDnrRules(): Promise<void> {
                 type: 'modifyHeaders' as chrome.declarativeNetRequest.RuleActionType,
                 requestHeaders: [{ header: 'Referer', operation: 'set' as chrome.declarativeNetRequest.HeaderOperation, value: 'https://user.qzone.qq.com/' }],
             },
-            condition: { urlFilter, resourceTypes: ['xmlhttprequest' as chrome.declarativeNetRequest.ResourceType] },
+            condition: { urlFilter, initiatorDomains: refererInitiators, resourceTypes: ['xmlhttprequest' as chrome.declarativeNetRequest.ResourceType] },
         });
     });
     // 助手直写目录时的媒体跨域放行
@@ -196,7 +205,10 @@ async function removeDnrRules(): Promise<void> {
  */
 async function addDnrHostRule(host: string): Promise<{ added: boolean; persisted: boolean }> {
     if (!chrome.declarativeNetRequest) return { added: false, persisted: false };
-    if (!host) return { added: false, persisted: false };
+    // 护栏：拒绝 TLD/公共后缀（如历史遗留的 `com`），避免注册 `||com^` 影响所有 .com 站点
+    const normalizedHost = sanitizeRefererDomains([host])[0];
+    if (!normalizedHost) return { added: false, persisted: false };
+    host = normalizedHost;
     const urlFilter = `||${host}^`;
     const existing = await chrome.declarativeNetRequest.getDynamicRules();
     // 去重：避免重复注册同一 host 导致 updateDynamicRules 抛重复 id
@@ -206,21 +218,27 @@ async function addDnrHostRule(host: string): Promise<{ added: boolean; persisted
     // id 使用高位区间（>=5000）自增，避开既有 referer 规则(1..N) 与全局 CORS 规则(1000)，避免冲突
     const hostRuleIds = existing.map((r) => r.id).filter((id) => id >= 5000);
     const nextId = (hostRuleIds.length ? Math.max(...hostRuleIds) : 5000) + 1;
-    const rule = buildRefererRule(host, nextId);
+    const rule = buildRefererRule(host, nextId, getRefererInitiatorDomains());
     await chrome.declarativeNetRequest.updateDynamicRules({ addRules: [rule] });
     const persisted = await persistRefererHost(host);
     return { added: true, persisted };
 }
 
-/** 把自动发现的 host 追加进 refererUrls 并落盘（合并默认，避免覆盖已有配置） */
+/** 把自动发现的 host 追加进 refererUrls 并落盘（合并默认，避免覆盖已有配置；顺带清理历史污染项） */
 async function persistRefererHost(host: string): Promise<boolean> {
+    const normalizedHost = sanitizeRefererDomains([host])[0];
+    if (!normalizedHost) return false;
     const sync = await chrome.storage.sync.get(['Common']);
     const common: any = sync.Common || {};
-    const base: string[] = Array.isArray(common.refererUrls) ? [...common.refererUrls] : [...(COMMON_DEFAULTS.refererUrls as string[])];
-    if (base.includes(host)) return false;
-    common.refererUrls = [...base, host];
+    const previous: string[] = Array.isArray(common.refererUrls) ? [...common.refererUrls] : [...(COMMON_DEFAULTS.refererUrls as string[])];
+    const base = sanitizeRefererDomains(previous);
+    const alreadyIncluded = base.includes(normalizedHost);
+    const next = alreadyIncluded ? base : [...base, normalizedHost];
+    const changed = next.length !== previous.length || next.some((url, i) => url !== previous[i]);
+    if (!changed) return false;
+    common.refererUrls = next;
     await chrome.storage.sync.set({ Common: common });
-    return true;
+    return !alreadyIncluded;
 }
 
 export default defineBackground(() => {
@@ -657,8 +675,8 @@ export default defineBackground(() => {
             try { host = new URL(url).hostname; } catch { /* ignore */ }
             if (host) {
                 try {
-                    const parent = host.includes('.') ? host.split('.').slice(1).join('.') : host;
-                    await addDnrHostRule(parent);
+                    const ruleDomain = getRefererRuleDomain(host);
+                    if (ruleDomain) await addDnrHostRule(ruleDomain);
                 } catch { /* DNR 不可用（如测试环境）时忽略，回退为无 Referer 请求 */ }
             }
             try {
