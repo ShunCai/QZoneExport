@@ -30,6 +30,86 @@ export function extractHost(url: string): string | null {
 }
 
 /**
+ * 常见两级公共后缀的第二级标签（如 com.cn、co.uk、com.au）。
+ * 项目不引入 Public Suffix List 依赖，这里覆盖常见组合，避免把 `com.cn` / `co.uk`
+ * 这类公共后缀注册成 DNR 规则域名（`||com.cn^` 会影响所有 .com.cn 网站）。
+ */
+const COMMON_SECOND_LEVEL_SUFFIX_LABELS = new Set([
+    'ac',
+    'co',
+    'com',
+    'edu',
+    'go',
+    'gov',
+    'mil',
+    'ne',
+    'net',
+    'nom',
+    'or',
+    'org',
+]);
+
+/** 把输入域名规范化为小写标签数组；非法 hostname 返回 null。 */
+function splitDomainLabels(value: string): string[] | null {
+    if (typeof value !== 'string') return null;
+    const normalized = value.trim().toLowerCase().replace(/\.+$/, '');
+    if (!normalized || normalized.length > 253) return null;
+    const labels = normalized.split('.');
+    for (const label of labels) {
+        if (!label || label.length > 63 || !/^[a-z0-9-]+$/i.test(label) || label.startsWith('-') || label.endsWith('-'))
+            return null;
+    }
+    return labels;
+}
+
+/** 估算公共后缀占用的标签数（common second-level + 2 字母 ccTLD 记为 2，否则 1）。 */
+function getPublicSuffixLabelCount(labels: string[]): number {
+    const last = labels[labels.length - 1];
+    const secondLast = labels[labels.length - 2];
+    if (last && secondLast && last.length === 2 && COMMON_SECOND_LEVEL_SUFFIX_LABELS.has(secondLast))
+        return 2;
+    return 1;
+}
+
+/** 判断某个值是否是可用于 DNR urlFilter 的有效域名（不能是 `com` 这类单标签或公共后缀）。 */
+export function isValidRefererDomain(value: string): boolean {
+    const labels = splitDomainLabels(value);
+    if (!labels) return false;
+    return labels.length > getPublicSuffixLabelCount(labels);
+}
+
+/**
+ * 把媒体请求 host 归一化成注册 Referer 规则的域名。
+ *
+ * 原实现直接 `host.split('.').slice(1)`，两段式 host（如 example.com）会被截成 `com`，
+ * 生成 `||com^` 规则并污染所有 .com 站点。这里保留「去掉最左标签以覆盖同父域 302 重定向」
+ * 的策略，但当去掉后会只剩公共后缀时保留原 host；公共后缀/单标签输入直接拒绝。
+ */
+export function getRefererRuleDomain(host: string): string | null {
+    const labels = splitDomainLabels(host);
+    if (!labels) return null;
+    const suffixCount = getPublicSuffixLabelCount(labels);
+    if (labels.length <= suffixCount) return null;
+    if (labels.length === suffixCount + 1) return labels.join('.');
+    return labels.slice(1).join('.');
+}
+
+/** 清理 refererUrls 历史值：去空、去重、统一小写，并过滤 `com` / `com.cn` 等污染项。 */
+export function sanitizeRefererDomains(urls: readonly unknown[]): string[] {
+    if (!Array.isArray(urls)) return [];
+    const result: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of urls) {
+        if (typeof raw !== 'string') continue;
+        const host = raw.trim().toLowerCase().replace(/\.+$/, '');
+        if (!host || seen.has(host) || !isValidRefererDomain(host)) continue;
+        seen.add(host);
+        result.push(host);
+    }
+    return result;
+}
+
+/**
  * 错误文案是否为「疑似 Referer 缺失 / 跨域鉴权」类，值得尝试自动加 Referer 规则。
  * 注意：Failed to fetch / CORS / 401 / 403 都可能是 Referer 缺失导致（也可能不是，
  * 如签名过期/死链），但自动补救动作（加 Referer + 重试一次）成本低且受「每 host 一次」限制，
@@ -49,9 +129,15 @@ export function looksLikeRefererMissing(error: string): boolean {
 /**
  * 针对某 host 生成一条「设置 Referer」的 DNR modifyHeaders 规则。
  * id 由调用方分配（避开既有 referer 规则 1..N 与全局 CORS 规则 1000）。
- * 规则对所有 xmlhttprequest 生效，与 registerDnrRules 中既有 referer 规则行为一致。
+ * 规则仅作用于 initiatorDomains（默认 qzone.qq.com 页面；background 传入扩展自身 ID），
+ * 与 registerDnrRules 中既有 referer 规则一致，避免改写用户正常浏览其它站点时的 Referer。
  */
-export function buildRefererRule(host: string, id: number): chrome.declarativeNetRequest.Rule {
+export function buildRefererRule(
+    host: string,
+    id: number,
+    initiatorDomains: readonly string[] = ['qzone.qq.com'],
+): chrome.declarativeNetRequest.Rule {
+    const initiators = [...new Set(initiatorDomains.filter(Boolean))];
     return {
         id,
         priority: 50,
@@ -63,6 +149,7 @@ export function buildRefererRule(host: string, id: number): chrome.declarativeNe
         },
         condition: {
             urlFilter: `||${host}^`,
+            ...(initiators.length ? { initiatorDomains: initiators } : {}),
             resourceTypes: ['xmlhttprequest' as chrome.declarativeNetRequest.ResourceType],
         },
     };
